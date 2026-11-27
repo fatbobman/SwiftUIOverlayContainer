@@ -1,406 +1,167 @@
-# SwiftUI Overlay Container 2
+# SwiftUI Overlay Container 3.0
 
-A highly customizable view container components for SwiftUI
+[![Swift 6.2+](https://img.shields.io/badge/Swift-6.2%2B-F05138.svg)](https://swift.org)
+[![Platforms](https://img.shields.io/badge/Platforms-iOS%2017%2B%20%7C%20iPadOS%2017%2B%20%7C%20macOS%2014%2B-blue.svg)](https://developer.apple.com)
+[![SPM](https://img.shields.io/badge/SPM-compatible-brightgreen.svg)](https://swift.org/package-manager)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-success.svg)](Package.swift)
+[![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](LICENSE)
 
-![os](https://img.shields.io/badge/Platform%20Compatibility-iOS%20|%20macOS%20|%20tvOS%20|%20watchOs-red) ![swift](https://img.shields.io/badge/Swift%20Compatibility-5.5-red)
+[简体中文](READMECN.md)
 
-[中文版说明](READMECN.md)
+**A deterministic overlay orchestration and lifecycle runtime for SwiftUI — not a pre-styled toast or popup widget library.**
 
-Table of Contents
-=================
+You bring any SwiftUI view. `SwiftUIOverlayContainer` owns everything that breaks when naive `.overlay` modifiers hit production: concurrent queues, capacity limits, refill pacing, debouncing, atomic in-place replacement, slot-level backdrop compositing, dismissal gestures, animation-verified lifecycle receipts, multi-window isolation, and scene reconnect recovery.
 
-* [SwiftUI Overlay Container 2](#swiftui-overlay-container-2)
-   * [Overview](#overview)
-   * [Motivation](#motivation)
-   * [Features](#features)
-   * [Quick Guide](#quick-guide)
-      * [Create a container](#create-a-container)
-      * [Show views in containers](#show-views-in-containers)
-      * [Dismiss all views in the specified container](#dismiss-all-views-in-the-specified-container)
-   * [Knowledge](#knowledge)
-      * [Container](#container)
-      * [Display type](#display-type)
-      * [Queue Type](#queue-type)
-      * [Configuring the container](#configuring-the-container)
-      * [The EnvironmentValue of container](#the-environmentvalue-of-container)
-      * [Container view](#container-view)
-      * [Configuring the container view](#configuring-the-container-view)
-      * [Container Manager](#container-manager)
-      * [The EnvironmentValue of container manager](#the-environmentvalue-of-container-manager)
-      * [Blockable animation](#blockable-animation)
-      * [Use outside of SwiftUI views](#use-outside-of-swiftui-views)
-   * [System Requirements](#system-requirements)
-   * [Installation](#installation)
-   * [Copyrights](#copyrights)
-   * [Help and Support](#help-and-support)
+Built for Swift 6 (`@MainActor` + `@Observable`), iOS / iPadOS 17+, and macOS 14+, with **zero external dependencies**.
 
+---
 
-## Overview
+## Why not just `.overlay` or `.sheet`?
 
-SwiftUI Overlay Container is a view container component for SwiftUI. It is a customizable, efficient and convenient view manager.
+Showing one toast in SwiftUI takes five lines of `.overlay`. Maintaining overlays across a real app fails on everything that comes next:
 
-With just a simple configuration, SwiftUI Overlay Container can do the basic work of view organization, queue handling, transitions, animations, interactions, display style configuration and so on for you, allowing developers to devote more effort to the implementation of the application view itself.
+- **Concurrent requests and atomic replacement**: Network errors, copy confirmations, and upload indicators arrive from different parts of your app at once. You need queueing (`.oneByOne`, `.oneByOneWaitFinish`, `.multiple`), capacity caps, refill delays, debouncing, and **atomic in-place replacement** (`Uploading…` → `Uploaded`) without a dismiss-then-reappear flicker.
+- **Exact animation receipts instead of `Task.sleep`**: SwiftUI's `.onDisappear` can trail visual removal by nearly a second, and guessing animation durations causes overlapping slots or premature dismissal. Each presentation returns an `OverlayHandle` that distinguishes `mounted`, `presented` (entry transition finished), and `removed(reason)` (exit transition actually finished), and exposes `waitUntilPresented()` and `waitUntilFinished()`. Built-in auto-dismiss counts only active window time.
+- **Declarative SwiftUI and imperative architecture on the same queue**: Views can bind overlays with `isPresented:` or `item:` (honoring `withTransaction(\.disablesAnimations, true)`), while reducers, services, or external schedulers drive the exact same container via `OverlayController` and `OverlayHandle` — with deterministic bidirectional binding write-back.
+- **True multi-window isolation and floating overlay panels**: Wrap a `WindowGroup` in `.overlayContainerScope()` so every window reuses the same logical address (`.toast`) with isolated queues, or inject one shared `OverlayController` into both your main window and an independent floating HUD panel (including non-activating macOS `NSPanel` windows). Queues and handles survive temporary host detachment and reconnect.
+- **Layout, backdrop, and gesture mechanics without visual lock-in**: Switch between `.stacking`, `.vertical`, and `.horizontal` (with dynamic card resizing, RTL mirroring, per-card composited shadows, per-slot backdrop handoff, and child-priority dismissal gestures) while keeping full control over your card views.
 
-## Motivation
+---
 
-When we need to display new content in the upper layer of the view (for example: pop-up information, side menu, help tips, etc.), there are many excellent third-party solutions that can help us achieve it separately, but no solution can deal with different at the same time.
+## When to use (and when not to)
 
-In SwiftUI, describing views has become very easy, so we can completely extract the display logic in the above scenarios, create a library that can cover more usage scenarios, and help developers organize the display style and interaction logic of views .
+**Skip this library if** you only need a standard modal sheet, system alert, popover, or a single local banner on one screen — native SwiftUI `.sheet`, `.popover`, `.alert`, or `.overlay` is simpler and lighter.
 
-## Features
+**Use `SwiftUIOverlayContainer` when you are building:**
 
-* Multiple container support
-* Supports multiple views within a single container
-* Push views to any specified container within or outside of SwiftUI view code
-* The configuration of the container can be modified dynamically (except for `queue type` and `clipped`)
-* Views inside a container can be arranged in multiple ways
-* There are multiple queue types to guide the container on how to display the view
+- A global toast, notice, or banner lane fed by multiple views or services
+- Stacked or queued non-modal cards with capacity limits, refill spacing, or debouncing
+- Progress-to-result transitions that must swap atomically in place (`try handle.replace { … }`)
+- An external scheduler or reducer (such as a priority queue or VoiceOver-aware notification controller) that needs exact `presented` and `removed` receipts
+- Multi-window iPadOS / macOS apps or independent floating HUD / overlay windows that require strict window isolation and active-time timers
 
-## Quick Guide
+---
 
-> For more details, see the demo in the library and the comments in the source code.
+## Mental model in 30 seconds
 
-### Create a container
+1. **Controller & Scope (`OverlayController`, `.overlayContainerScope`)** — Defines the ownership and isolation boundary (one per window via `.overlayContainerScope()`, explicit injection for cross-window HUDs, or `OverlayController.shared` for simple single-window apps).
+2. **Container (`.overlayContainer` / `OverlayContainer`)** — A named presentation lane (`OverlayContainerID`) hosted on a view or standalone canvas. It owns the layout, queue policy, alignment, display order, debounce, safe areas, and default presentation style.
+3. **Presentation & Handle (`.overlayPresentation` / `try controller.show` / `OverlayHandle`)** — Each admitted request gets a stable `OverlayHandle` representing that single presentation instance, with synchronous `state`, atomic `replace`, `dismiss`, event callbacks, and async `waitUntilPresented()` / `waitUntilFinished()`.
 
-Create a view container on top of the specified view with the same dimensions as the view it is attached to.
+---
+
+## Quick taste
+
+### 1. Declare a window-scoped container and drive it declaratively
 
 ```swift
-VStack{
-    // your view
+import SwiftUI
+import SwiftUIOverlayContainer
+
+extension OverlayContainerID {
+    static let toast: Self = "toast"
 }
-.overlayContainer("containerA", containerConfiguration: AConfiguration())
-```
 
-When no view container is required to be attached to a view.
+extension OverlayContainerConfiguration {
+    static let toastLane = Self(
+        layout: .stacking,
+        queue: .oneByOne,
+        alignment: .bottom,
+        presentationDefaults: .init(
+            transition: .opacity,
+            autoDismiss: .after(.seconds(3))
+        )
+    )
+}
 
-```swift
-ViewContainer("containerB", configuration: BConfiguration())
-```
-
-### Show views in containers
-
-Display the view `MessageView` in the view container `containerA`
-
-```swift
-.containerView(in: "containerA", configuration: ViewConfiguration(), isPresented: $show, content: MessageView())
-```
-
-Use the container manager
-
-```swift
-struct ContentView1: View {
-    @Environment(\.overlayContainerManager) var manager
-    var body: some View {
-        VStack {
-            Button("push view in containerB") {
-                manager.show(view: MessageView(), in: "containerB", using: ViewConfiguration())
-            }
+@main
+struct MyApp: App {
+    var body: some Scene {
+        WindowGroup {
+            EditorView()
+                .overlayContainer(.toast, configuration: .toastLane)
+                .overlayContainerScope()
         }
     }
 }
-```
 
-### Dismiss all views in the specified container
+struct EditorView: View {
+    @State private var notice: Notice?
 
-```swift
-struct ContentView1: View {
-    @Environment(\.overlayContainerManager) var manager
     var body: some View {
-        VStack {
-            Button("push view in containerB") {
-                manager.dismissAllView(in: ["containerA","containerB"], animated: true)
+        DocumentCanvas(notice: $notice)
+            .overlayPresentation(item: $notice, in: .toast) { notice in
+                NoticeCard(notice)
             }
-        }
     }
 }
 ```
 
-## Knowledge
-
-### Container
-
-The component that receives and displays the view. At least for the container you need to set: name, view display type, view queue type.
-
-You can set the default view style for the container, and for style properties not specified by the view, the container's default settings will be used instead.
-
-### Display type
-
-* stacking
-
-  When multiple views are displayed in the container at the same time, the views are arranged along the Z axis. It behaves like `ZStack`.
-
-  ![stacking](Image/stacking.gif)
-
-* horizontal
-
-  When multiple views are displayed in the container at the same time, the views are arranged along the X axis. It behaves like `HStack`.
-
-  ![horizontal](Image/horizontal.gif)
-
-* vertical
-
-  When multiple views are displayed in the container at the same time, the views are arranged along the Y axis. It behaves like `VStack`.
-
-  ![vertical](Image/vertical.gif)
-
-### Queue Type
-
-* multiple
-
-  Multiple views can be displayed within a container at the same time. When the given number of views exceeds the maximum number of views set by the container, the excess views will be temporarily stored in the waiting queue, and will be replenished one by one after the displayed views are dismissed.
-
-  ![multiple](Image/multiple.gif)
-
-* oneByOne
-
-  Only one view can be displayed in the container at the same time. The newly added view will automatically replace the one being displayed.
-
-  ![oneByOne](Image/oneByOne.gif)
-
-* oneByOneWaitFinish
-
-  One view can be displayed in the container at the same time. Only after the currently displayed view is dismissed, the new view can be displayed.
-
-  ![oneByOneWaitFinish](Image/oneByOneWaitFinish.gif)
-
-### Configuring the container
-
-The configuration of the container must set at least the following properties:
+### 2. Orchestrate the same lane imperatively from a reducer or service
 
 ```swift
-struct MyContainerConfiguration:ContainerConfigurationProtocol{
-    var displayType: ContainerViewDisplayType = .stacking
-    var queueType: ContainerViewQueueType = .multiple
-}
-```
-
-Other properties:
-
-* delayForShowingNext
-
-  Time interval to replenish the next view
-
-* maximumNumberOfViewsInMultipleMode
-
-  The maximum number of views that can be displayed simultaneously in the container in multiple mode
-
-* spacing
-
-  Spacing between views in vertical and horizontal modes
-
-* insets
-
-  In stacking mode, the value is an insets value of the view. In horizontal and vertical mode, the value is an insets value of the view group
-
-* clipped
-
-  Clipping the container, set to true when you want to limit the bounds of the view transition
-
-* ignoresSafeArea
-
-  Expending the container out of it's safe area. The default value is `.disable` (do not ignore), `.all` (ignore all safe area) and `.custom` (customize regions and edges)
-
-* queueControlOperator
-
-  Execute the window operation only after the specified time interval has elapsed，default is `none`，that is, not enabled
-  
-  It is only applicable to special needs scenarios, such as using OverallContainer instead of Sheet.In a List, clicking each row will pop up a window. In this case, if the user accidentally uses multiple fingers to click, it will open multiple window condition.Enable the debounce function for the container, and the container will only retain one valid operation in a short period of time. Usually just set the duetime to 0.1 seconds( `.debounce(seconds: 0.1)` )
-
-* Configuration for all other container views (used as defaults for container views)
-
-  See Configuring Container Views below for details
-
-### The EnvironmentValue of container
-
-Each container provides an environment value - `overlayContainer` for the view inside the container. The view inside the container can obtain the container's information (name, size, display type, queue type) through this value and perform the behavior of dismissing itself.
-
-```swift
-struct MessageView: View {
-    @Environment(\.overlayContainer) var container
-    var body: some View {
-        RoundedRectangle(cornerRadius: 10)
-            .frame(width: 300, height: 10)
-            .overlay(
-                HStack {
-                    Text("container Name:\(container.containerName)")
-                    Button("Dismiss me"){
-                        container.dismiss()
-                    }
-                }
-            )
+@MainActor
+func uploadDocument(using overlays: OverlayController) async throws {
+    try Task.checkCancellation()
+    let progress = try overlays.show(
+        in: .toast,
+        presentation: .init(autoDismiss: .disabled)
+    ) {
+        UploadProgressCard()
     }
-}
-```
+    defer { progress.dismiss() }
 
-### Container view
+    try await performUpload()
+    try Task.checkCancellation()
 
-All SwiftUI views can be displayed inside a container. You can create the same view configuration for similar functional views, or make a specific view conform to the `ContainerViewConfigurationProtocol` protocol and set it separately.
-
-### Configuring the container view
-
-```swift
-public protocol ContainerViewConfigurationProtocol {
-    var alignment: Alignment? { get }
-    var tapToDismiss: Bool? { get }
-    var backgroundStyle: ContainerBackgroundStyle? { get }
-    var backgroundTransitionStyle: ContainerBackgroundTransitionStyle { get }
-    var shadowStyle: ContainerViewShadowStyle? { get }
-    var dismissGesture: ContainerViewDismissGesture? { get }
-    var transition: AnyTransition? { get }
-    var autoDismiss: ContainerViewAutoDismiss? { get }
-    var disappearAction: (() -> Void)? { get }
-    var appearAction: (() -> Void)? { get }
-    var animation: Animation? { get }
-}
-```
-
-* alignment
-
-  Sets the alignment of the view or view group within the container. In stacking mode, you can set a different alignment for each view, and in vertical or horizontal mode, all views (view groups) share the container's alignment settings.
-
-* tapToDismiss
-
-  Whether to allow the view to be dismissed by clicking on the background if the backgroundStyle is set for the view.
-
-  *See the project demo code for details*
-
-* backgroundStyle
-
-  Set the background for the container view. Currently supports color, blur, customView.
-
-  Some versions of operating systems (iOS 14, watchOS) do not support blur mode. If you want to use blur in these versions, you can wrap other blur codes through customView.
-
-  *See the project demo code for details*
-  
-  ![background](Image/background.gif)
-
-* backgroundTransitionStyle
-
-  background transitions. Default is opacity, set to identity to cancel the transition.
-
-* shadowStyle
-
-  Add shadow to view
-
-* dismissGesture
-
-  Add a cancel gesture to the view, currently supports single tap, double tap, long press, swipe left, swipe right, swipe up, swipe down, and custom gesture.
-
-  Use `eraseToAnyGestureForDismiss` to erase the type when using custom gestures.
-
-  ```swift
-  let gesture = LongPressGesture(minimumDuration: 1, maximumDistance: 5).eraseToAnyGestureForDismiss()
-  ```
-
-  Under tvOS, only long press are supported
-
-  *See the project demo code for details*
-  
-  ![gesture](Image/gesture.gif)
-
-* transition
-
-  Transition of view
-
-* animation
-
-  The animation of the view transitions
-
-* autoDismiss
-
-  Whether to support automatic dismissing. `.seconds(3)` means that the view will be automatically dismissed after 3 seconds.
-
-  *See the project demo code for details*
-
-* disappearAction
-
-  Closure that executes after the view is dismissed
-
-* appearAction
-
-  Closure that executes before the view is displayed in the container
-
-### Container Manager
-
-The container manager is the bridge between the program code and the container. By calling specific methods of the container manager, the user allows the specified container to perform tasks such as displaying a view, dismissing a view, etc.
-
-### The EnvironmentValue of container manager
-
-In SwiftUI, the view code calls the container manager through the environment value.
-
-```swift
-struct ContentView1: View {
-    @Environment(\.overlayContainerManager) var manager
-    var body: some View {
-        VStack {
-            Button("push view in containerB") {
-                manager.show(view: MessageView(), in: "containerB", using: ViewConfiguration())
-            }
-        }
+    // Swap progress -> result atomically in the same slot without a dismiss/reappear gap.
+    let done = try progress.replace(transition: .identity) {
+        UploadSucceededCard()
     }
+
+    _ = try await done.waitUntilFinished()
 }
 ```
 
-The methods currently provided by the Container Manager are.
+The deferred dismissal cleans up the progress card if the upload fails, the task is cancelled, or `replace` throws. After a successful replacement, the result card has its own handle and follows the container's auto-dismiss configuration.
 
-* show(view: Content, with ID: UUID?, in container: String, using configuration: ContainerViewConfigurationProtocol, animated: Bool) -> UUID?
+> Need to skip animation for a single declarative update? Wrap the binding write in `withTransaction(\.disablesAnimations, true) { … }`. Read `overlays.snapshot(in: .toast)` on `@MainActor` for the current presentation and waiting queues, occupied slot count, and host status (`isMounted`, `isActive`). Observation tracks changes per container.
 
-  Show the view in the specified container, the return value is the ID of the view
+---
 
-* dismiss(view id: UUID, in container: String, animated flag: Bool)
+## Requirements and installation
 
-  Dismiss the view with the specified ID In the specified container,
+**3.0 is a breaking upgrade.** If you are upgrading from 2.x, start with the [migration guide](Docs/v3-migration.md).
 
-* dismissAllView(notInclude excludeContainers: [String], onlyShowing: Bool, animated flag: Bool)
+- **Platforms**: iOS / iPadOS 17.0+, macOS 14.0+
+- **Toolchain**: Swift 6.2+ (Swift 6 language mode)
+- **Dependencies**: None
 
-  Dismisses views in all containers except the specified container. When `onlyShow` is true, only the view that is being displayed is dismissed.
+In Xcode, add `https://github.com/fatbobman/SwiftUIOverlayContainer.git` as a Swift package. Choose **Up to Next Major Version** from `3.0.0` and add the `SwiftUIOverlayContainer` product to your target. To try the candidate before the tag is available, add a local checkout of the `3.0` branch.
 
-* dismissAllView(in containers: [String], onlyShowing: Bool, animated flag: Bool)
+Projects targeting earlier OS versions, tvOS, or watchOS can stay on [2.4.3](https://github.com/fatbobman/SwiftUIOverlayContainer/tree/2.4.3).
 
-  Dismiss all views in the specified containers
-  
-* dismissTopmostView(in containers: [String], animated flag: Bool)
+---
 
-  Dismiss the top view in specified containers
+## Documentation & Demo
 
-### Blockable animation
+Once you decide the architecture fits your app, dive into the exact specifications and runnable examples:
 
-The transition animation can be forced to cancel when `animated` is set to false, either by calling the container manager directly or by using a View modifier.
+- **API Reference & Examples**: [Docs/v3-api.md](Docs/v3-api.md) (Chinese) — public signatures, configuration inheritance, lifecycle receipts, and window cleanup.
+- **Migrating from 2.4.3**: [Docs/v3-migration.md](Docs/v3-migration.md) (Chinese) — moving from `ContainerManager` & protocol configs to `OverlayController`, value configs, unified `Logger`, and updated linear ordering.
+- **Multi-platform Demo (iPhone, iPad, Mac)**: [Demo/README.md](Demo/README.md) — install [Tuist](https://tuist.dev/), run `tuist generate --path Demo`, and run the `OverlayDemo` scheme.
+- **Legacy 2.4.3**: [Version 2.4.3 tree](https://github.com/fatbobman/SwiftUIOverlayContainer/tree/2.4.3)
 
-This is useful when dealing with scenarios such as Deep Link.
+---
 
-![animation](Image/animation.gif)
+## Stay Connected & Support
 
-### Use outside of SwiftUI views
+- **Fatbobman's Swift Weekly**: Subscribe to curated weekly articles, tools, and reflections on Swift, SwiftUI, and Apple platforms at [weekly.fatbobman.com](https://weekly.fatbobman.com), or read in-depth posts at [fatbobman.com](https://fatbobman.com).
+- **Feedback**: Open a GitHub Issue for bug reports and feature discussions, or reach out on X / Twitter **[@fatbobman](https://x.com/fatbobman)**.
+- **Sponsor**: If this library saves you time in production, consider buying me a coffee:
 
-If you want to call the container manager outside of a SwiftUI view, you can call the ContainerManager singleton directly:
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/fatbobman)
 
-```swift
-let manager = ContainerManager.share
-manager.show(view: MessageView(), in: "containerB", using: ViewConfiguration())
-```
+## License
 
-## System Requirements
-
-* iOS 14+
-* macOS 11+
-* tvOS 14+
-* watchOS 7+
-
-## Installation
-
-The preferred way to install SwiftUIOverlayContainer is through the Swift Package Manager.
-
-```swift
-dependencies: [
-  .package(url: "https://github.com/fatbobman/SwiftUIOverlayContainer.git", from: "2.0.0")
-]
-```
-
-## Copyrights
-
-This library is released under the MIT license. See [LICENSE](LICENSE) for details.
-
-## Help and Support
-
-You can give your feedback or suggestions by creating Issues. You can also contact me on Twitter **[@fatbobman](https://twitter.com/fatbobman)**.
+Released under the [MIT License](LICENSE).

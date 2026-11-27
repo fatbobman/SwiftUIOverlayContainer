@@ -1,37 +1,28 @@
-// swift-tools-version:5.5
-// The swift-tools-version declares the minimum version of Swift required to build this package.
+// swift-tools-version: 6.2
 
 import PackageDescription
 
 let package = Package(
     name: "SwiftUIOverlayContainer",
-    platforms: [
-        .iOS(.v14),
-        .macOS(.v11),
-        .tvOS(.v14),
-        .watchOS(.v7)
-    ],
-    products: [
-        // Products define the executables and libraries a package produces, and make them visible to other packages.
-        .library(
-            name: "SwiftUIOverlayContainer",
-            targets: ["SwiftUIOverlayContainer"]
-        )
-    ],
-    dependencies: [
-        // Dependencies declare other packages that this package depends on.
-        // .package(url: /* package url */, from: "1.0.0"),
-    ],
+    platforms: [.iOS(.v17), .macOS(.v14)],
+    products: [.library(name: "SwiftUIOverlayContainer", targets: ["SwiftUIOverlayContainer"])],
     targets: [
-        // Targets are the basic building blocks of a package. A target can define a module or a test suite.
-        // Targets can depend on other targets in this package, and on products in packages this package depends on.
         .target(
             name: "SwiftUIOverlayContainer",
-            dependencies: []
+            swiftSettings: [
+                .defaultIsolation(MainActor.self),
+                .enableUpcomingFeature("InternalImportsByDefault"),
+                .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
+            ]
         ),
         .testTarget(
             name: "SwiftUIOverlayContainerTests",
             dependencies: ["SwiftUIOverlayContainer"]
-        )
-    ]
+        ),
+        .testTarget(
+            name: "SwiftUIOverlayContainerConsumerTests",
+            dependencies: ["SwiftUIOverlayContainer"]
+        ),
+    ],
+    swiftLanguageModes: [.v6]
 )

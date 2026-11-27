@@ -1,0 +1,104 @@
+name: Swift package and Demo
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain and runtime
+        run: |
+          xcodebuild -version
+          swift --version
+          sw_vers
+          xcrun simctl list runtimes available
+
+      - name: Check Swift formatting
+        run: swift format lint --strict --recursive Package.swift Sources Tests Demo/Project.swift Demo/Sources Demo/UITests
+
+      - name: Run macOS package tests
+        run: swift test
+
+      - name: Select an available iPhone simulator
+        id: simulator
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          def version(number):
+              return tuple(map(int, number.split('.')[:2]))
+
+          sdk = version(subprocess.check_output(
+              ['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'], text=True).strip())
+          devices = json.loads(subprocess.check_output(
+              ['xcrun', 'simctl', 'list', 'devices', 'available', '--json'], text=True))['devices']
+          runtime_prefix = 'com.apple.CoreSimulator.SimRuntime.iOS-'
+          iphone_prefix = 'com.apple.CoreSimulator.SimDeviceType.iPhone-'
+          candidates = []
+          for runtime, simulators in devices.items():
+              if not runtime.startswith(runtime_prefix):
+                  continue
+              os_version = version(runtime.removeprefix(runtime_prefix).replace('-', '.'))
+              if not (17, 0) <= os_version <= sdk:
+                  continue
+              for simulator in simulators:
+                  is_iphone = simulator.get('deviceTypeIdentifier', '').startswith(iphone_prefix)
+                  if simulator.get('isAvailable') and is_iphone:
+                      candidates.append((os_version, simulator))
+          if not candidates:
+              raise SystemExit(f'No available iPhone simulator supported by iOS SDK {sdk}')
+
+          os_version, simulator = max(candidates, key=lambda pair: (pair[0], pair[1]['state'] == 'Booted'))
+          print(f"Using {simulator['name']} on {'.'.join(map(str, os_version))}")
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f"udid={simulator['udid']}", file=output)
+          PY
+
+      - name: Run iPhone simulator package tests
+        env:
+          IOS_SIMULATOR: ${{ steps.simulator.outputs.udid }}
+        run: |
+          xcodebuild -scheme SwiftUIOverlayContainer \
+            -destination "platform=iOS Simulator,id=$IOS_SIMULATOR" \
+            -derivedDataPath "$RUNNER_TEMP/overlay-package-ios" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+
+      - name: Install Tuist
+        run: |
+          brew install --formula tuist/tuist/tuist@4.218.5
+          echo "$(brew --prefix tuist/tuist/tuist@4.218.5)/bin" >> "$GITHUB_PATH"
+
+      - name: Generate the Demo workspace
+        run: |
+          tuist version
+          tuist generate --path Demo --no-open --cache-profile none
+
+      - name: Build the Demo on both platforms
+        env:
+          IOS_SIMULATOR: ${{ steps.simulator.outputs.udid }}
+        run: |
+          xcodebuild -workspace Demo/OverlayDemo.xcworkspace -scheme OverlayDemo \
+            -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/overlay-demo-mac" CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -workspace Demo/OverlayDemo.xcworkspace -scheme OverlayDemo \
+            -destination "platform=iOS Simulator,id=$IOS_SIMULATOR" \
+            -derivedDataPath "$RUNNER_TEMP/overlay-demo-ios" CODE_SIGNING_ALLOWED=NO build
